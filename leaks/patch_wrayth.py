@@ -20,8 +20,9 @@ FIX 1 - THE LEAKY PEN  (GDI handles)
   The "hand" window class WndProc (VA 0x42a210) calls CreatePen on every WM_PAINT when
   an item/spell is in the hand, selects the pen into the paint DC and never restores the
   old pen or deletes the new one.  After about 10,000 leaked handles Wrayth crashes.
-  The patch keeps the old pen and the new pen in two stack slots ([esp+0x3c],
-  [esp+0x40], zeroed on entry to the paint path).  After drawing, it reselects the old
+  The patch keeps the old pen and the new pen in two stack slots ([esp+0x34],
+  [esp+0x38], zeroed on entry to the paint path; both are dead after CreatePen and
+  untouched by Polyline).  After drawing, it reselects the old
   pen (SelectObject returns the new pen) and deletes the new pen; if the select failed
   it deletes the new pen directly.  Three code edits plus two code caves in .text
   padding.  (Behaviour change: a failed SelectObject no longer builds the error object
@@ -43,28 +44,28 @@ FIX 2 - THE PROGRESSBAR LEAK  (heap growth, about 20 KB per vitals update)
   Descriptors themselves also piled up (nothing disposed the ones built for the vitals
   bars), so four hooks are installed, none of which relocates an instruction:
     A. ctor call at 0x49510c     run the real ctor, then record {parent, child}.
-    B. call 0x424ca0 at 0x414b3b before a window descriptor is destroyed, dispose every
-                                 recorded child of it (grandchildren first).
+    B. dtor call at 0x4952c3     inside Descriptor's deleting destructor (vtbl[0]),
+                                 scrub any slot referencing this descriptor as a child,
+                                 and (unless global shutdown flag 0x578b34 is set)
+                                 dispose every recorded child of it before running the
+                                 real destructor.
     C. std::string::assign at 0x49514a
                                  after a child is named, dispose any OTHER recorded child
                                  of the same parent with the same name (a stale
                                  predecessor).
     D. lookup call at 0x4950d9   when it finds an existing descriptor, release the extra
                                  reference.
-  Disposal of a child is exactly what 0x424ca0 does for a window:
-        if (child->+0x24) { 0x495190(child, 0);  child->vtbl[0](child, 1); }
+  Disposal of a child calls its virtual deleting destructor directly:
+        child->vtbl[0](child, 1)
+  so ~Descriptor unregisters it from the event-handler map (0x578b60) and element
+  registry (0x578b38), releases its element (if non-null), and frees the descriptor
+  itself (including null-element dummy descriptors).
   Code, counters and the table live in a NEW section (.lkfix); everything is addressed
   relative to `call $+0 / pop reg`, so a rebase is harmless.  All branch compares are
   unsigned, so the image is safe above 2 GB.
 
 LAA (activates by default; --no-laa to skip)
   Sets IMAGE_FILE_LARGE_ADDRESS_AWARE so 64-bit Windows allows 4 GB instead of 2 GB.
-
-READOUT (WinDbg):  dd Wrayth+<offset printed at the end> l5
-    [0] children recorded   [1] children disposed   [2] table-full events
-    [3] stale same-name children replaced
-    [4] lookups that hit an existing descriptor (one stray reference released each)
-  Healthy: [2] stays 0, [0]-[1] settles instead of growing, [4] tracks [0].
 
 ---------------------------------------------------------------------------------
 """
@@ -165,13 +166,13 @@ def gdi_patches(orig):
     # Patch 1: save old pen + new pen (34 bytes at 0x2A4B6, VA 0x42A4B6)
     p1_off = 0x2A4B6
     need(p1_off, GDI_ORIG_P1, 'GDI patch 1')
-    p1_new = (b'\x89\x44\x24\x3c'          # mov [esp+0x3c], eax   old pen (SelectObject)
-              b'\x89\x7c\x24\x40'          # mov [esp+0x40], edi   new pen (CreatePen)
+    p1_new = (b'\x89\x44\x24\x34'          # mov [esp+0x34], eax   old pen (SelectObject)
+              b'\x89\x7c\x24\x38'          # mov [esp+0x38], edi   new pen (CreatePen)
               b'\xeb\x27'                  # jmp 0x42a4e7
               + b'\x90' * 24)
     assert len(p1_new) == 34
     assert 0x42A4C0 + 0x27 == 0x42A4E7   # jmp ends at 0x42A4C0
-    patches.append(dict(name='GDI patch 1: save old pen [esp+0x3c] + new pen [esp+0x40]',
+    patches.append(dict(name='GDI patch 1: save old pen [esp+0x34] + new pen [esp+0x38]',
                         off=p1_off, va=0x42A4B6, orig=GDI_ORIG_P1, new=p1_new))
 
     # Patch 2a: jump to cave 2 (5 bytes at 0x2A34F)
@@ -190,7 +191,7 @@ def gdi_patches(orig):
 
     # Cave 1: pen cleanup
     c1 = bytearray()
-    c1 += b'\x8b\x44\x24\x3c'                 # 0:  mov eax, [esp+0x3c]      old pen
+    c1 += b'\x8b\x44\x24\x34'                 # 0:  mov eax, [esp+0x34]      old pen
     c1 += b'\x85\xc0'                         # 4:  test eax, eax
     c1 += b'\x74\x11'                         # 6:  je case B (25)
     c1 += b'\x50'                             # 8:  push eax (old pen)
@@ -199,7 +200,7 @@ def gdi_patches(orig):
     c1 += b'\x50'                             # 16: push eax (the new pen it returns)
     c1 += b'\xff\x15\xf0\xb0\x51\x00'        # 17: call [DeleteObject]
     c1 += b'\xeb\x0f'                         # 23: jmp lea (40)
-    c1 += b'\x8b\x44\x24\x40'                 # 25: mov eax, [esp+0x40]      new pen, never selected
+    c1 += b'\x8b\x44\x24\x38'                 # 25: mov eax, [esp+0x38]      new pen, never selected
     c1 += b'\x85\xc0'                         # 29: test eax, eax
     c1 += b'\x74\x07'                         # 31: je lea (40)
     c1 += b'\x50'                             # 33: push eax
@@ -221,8 +222,8 @@ def gdi_patches(orig):
 
     # Cave 2: zero the pen slots, then run the displaced instructions
     c2 = bytearray()
-    c2 += b'\xc7\x44\x24\x3c\x00\x00\x00\x00'   # mov dword [esp+0x3c], 0
-    c2 += b'\xc7\x44\x24\x40\x00\x00\x00\x00'   # mov dword [esp+0x40], 0
+    c2 += b'\xc7\x44\x24\x34\x00\x00\x00\x00'   # mov dword [esp+0x34], 0
+    c2 += b'\xc7\x44\x24\x38\x00\x00\x00\x00'   # mov dword [esp+0x38], 0
     c2 += b'\x8d\x4c\x24\x50'                   # lea ecx, [esp+0x50]   (displaced original)
     c2 += b'\x51'                               # push ecx              (displaced original)
     back2 = GDI_CAVE2_VA + len(c2)
@@ -275,27 +276,27 @@ def apply_laa(data):
 # ====================================================================== FIX 2: progressBar leak
 
 SITE_CREATE = 0x0049510C        # call 0x494e90  (descriptor ctor, in GetChild)
-SITE_DISPOSE = 0x00414B3B       # call 0x424ca0  (window dtor disposing its descriptor)
+SITE_DTOR = 0x004952C3          # call 0x4951e0  (inside Descriptor::vtbl[0] deleting dtor)
 SITE_ASSIGN = 0x0049514A        # 8d 4e 04 ff 15 <slot>: lea ecx,[esi+4] / call [slot]
 ASSIGN_RESUME = 0x00495153      # first byte after the original `call [slot]`
 SITE_FIND = 0x004950D9          # call 0x4947c0 (registry lookup by element) in GetChild
 REAL_CTOR = 0x00494E90
 REAL_FIND = 0x004947C0
-REAL_DETACH = 0x00495190        # SetTarget(desc, 0): erase registry entry + release element
-REAL_DESTROY = 0x00424CA0       # window-descriptor destroy
+REAL_DTOR = 0x004951E0          # Descriptor::~Descriptor
+FLAG_SHUTDOWN = 0x00578B34      # non-zero during 0x494770 full-registry teardown
 
 LEAK_SIGNATURES = [
     (REAL_CTOR,        bytes.fromhex('6aff68')),
-    (REAL_DETACH,      bytes.fromhex('83ec1456578bf9')),
-    (REAL_DESTROY,     bytes.fromhex('568b742408837e2400')),
+    (REAL_DTOR,        bytes.fromhex('6aff68481c5100')),
+    (0x0049522E,       bytes.fromhex('803d348b570000')),      # cmp byte [FLAG_SHUTDOWN], 0
     (REAL_FIND,        bytes.fromhex('83ec08535556')),
     (SITE_CREATE - 7,  bytes.fromhex('8b552051528bc8e8')),
     (SITE_FIND - 1,    bytes.fromhex('52e8')),
-    (SITE_DISPOSE - 7, bytes.fromhex('8b0da48c570050e8')),
-    (SITE_ASSIGN - 1,  bytes.fromhex('508d4e04ff15')),       # + imm32 slot, then:
+    (SITE_DTOR - 3,    bytes.fromhex('568bf1e8')),            # push esi; mov esi,ecx; call
+    (SITE_ASSIGN - 1,  bytes.fromhex('508d4e04ff15')),        # + imm32 slot, then:
     (ASSIGN_RESUME,    bytes.fromhex('57')),                  # push edi
 ]
-LEAK_CALL_SITES = ((SITE_CREATE, REAL_CTOR), (SITE_DISPOSE, REAL_DESTROY), (SITE_FIND, REAL_FIND))
+LEAK_CALL_SITES = ((SITE_CREATE, REAL_CTOR), (SITE_DTOR, REAL_DTOR), (SITE_FIND, REAL_FIND))
 
 NEW_SEC_NAME = b'.lkfix\0\0'
 NEW_SEC_CHARS = 0xE0000060      # CODE | INITIALIZED | EXECUTE | READ | WRITE
@@ -414,28 +415,17 @@ def build_leak_code(ks, code_va, cnt_va, tab_va, n_entries, slot_va):
     c.ins('pop edi'); c.ins('pop esi')
     c.ins('ret')
 
-    # ---- disp_one(child): cdecl.  Dispose one child and everything recorded under it.
-    #      Preserves ebx/esi/edi/ebp.
+    # ---- disp_one(child): cdecl.  Dispose one child via its deleting destructor.
+    #      stub_dtor disposes any recorded grandchildren first, and ~Descriptor handles
+    #      event-map (0x578b60) / registry (0x578b38) cleanup, COM Release, and freeing
+    #      the descriptor (including +0x24 == 0 dummy descriptors).  Preserves ebx/esi/edi/ebp.
     c.label('disp_one')
-    c.ins('push dword ptr [esp+4]')
-    c.call('disp')                              # grandchildren first
-    c.ins('add esp, 4')
-    c.ins('mov eax, dword ptr [esp+4]')
-    c.ins('cmp dword ptr [eax+0x24], 0')        # same guard 0x424ca0 uses
-    c.je('do_done')
-    c.ins('push eax')
-    c.ins('push 0')
-    c.ins('mov ecx, eax')
-    h = c.here('edx'); c.lea_from('edx', 'edx', h, REAL_DETACH)
-    c.ins('call edx')                           # 0x495190(child, 0)   ret 4
-    c.ins('pop eax')
-    c.ins('mov ecx, eax')
-    c.ins('mov edx, dword ptr [eax]')
+    c.ins('mov ecx, dword ptr [esp+4]')
+    c.ins('mov edx, dword ptr [ecx]')
     c.ins('mov edx, dword ptr [edx]')
     c.ins('push 1')
     c.ins('call edx')                           # child->vtbl[0](child, 1)   ret 4
     h = c.here('edx'); c.lock_inc('edx', h, DISP)
-    c.label('do_done')
     c.ins('ret')
 
     # ---- disp(parent): cdecl.  Dispose every recorded child of `parent`.
@@ -516,15 +506,44 @@ def build_leak_code(ks, code_va, cnt_va, tab_va, n_entries, slot_va):
     c.call('sweep')
     c.ins('ret 4')                              # pops the caller's pushed arg, like assign did
 
-    # ---- stub_dispose: replaces `call 0x424ca0` at SITE_DISPOSE
-    #      entry: [esp]=ret [esp+4]=desc, ecx=this
-    c.label('stub_dispose')
+    # ---- stub_dtor: replaces `call 0x4951e0` at SITE_DTOR (inside vtbl[0] deleting dtor).
+    #      entry: [esp]=0x4952c8, ecx=this, esi=this.  Preserves ebx/esi/edi/ebp and ecx.
+    #      Scrubs any slot referencing `this` as a child so no destruction path leaves a
+    #      dangling pointer; unless global shutdown (0x494770) is in progress, disposes all
+    #      recorded children of `this` before tail-calling the real ~Descriptor.
+    c.label('stub_dtor')
     c.ins('push ecx')
-    c.ins('push dword ptr [esp+8]')
-    c.call('disp')
+    c.ins('push ebx'); c.ins('push edi')
+    h = c.here('ebx')
+    c.lea_from('edx', 'ebx', h, FLAG_SHUTDOWN)
+    c.ins('xor eax, eax')
+    c.ins('mov al, byte ptr [edx]')             # eax = g_shutting_down (0 or non-zero)
+    c.lea_from('edi', 'ebx', h, tab_va)
+    c.lea_from('edx', 'ebx', h, tend)
+    c.label('sd_loop')
+    c.ins('cmp edi, edx')
+    c.jae('sd_after_scrub')
+    c.ins('cmp dword ptr [edi+4], ecx')         # slot.child == this?
+    c.je('sd_clear')
+    c.ins('test eax, eax')                      # during shutdown, also clear slot.parent == this
+    c.je('sd_next')
+    c.ins('cmp dword ptr [edi], ecx')
+    c.jne('sd_next')
+    c.label('sd_clear')
+    c.ins('mov dword ptr [edi], 0')
+    c.ins('mov dword ptr [edi+4], 0')
+    c.label('sd_next')
+    c.ins('add edi, 8')
+    c.jmp('sd_loop')
+    c.label('sd_after_scrub')
+    c.ins('test eax, eax')
+    c.jne('sd_done')
+    c.ins('push ecx')
+    c.call('disp')                              # dispose recorded children of `this`
     c.ins('add esp, 4')
-    c.ins('pop ecx')
-    h = c.here('edx'); c.lea_from('edx', 'edx', h, REAL_DESTROY)
+    c.label('sd_done')
+    c.ins('pop edi'); c.ins('pop ebx'); c.ins('pop ecx')
+    h = c.here('edx'); c.lea_from('edx', 'edx', h, REAL_DTOR)
     c.ins('jmp edx')
 
     # ---- stub_create: replaces `call 0x494e90` at SITE_CREATE
@@ -636,7 +655,7 @@ def apply_leak(data):
     struct.pack_into('<I', data, info['opt'] + 64, 0)                        # CheckSum
 
     for site, stub in ((SITE_CREATE, labels['stub_create']),
-                       (SITE_DISPOSE, labels['stub_dispose']),
+                       (SITE_DTOR, labels['stub_dtor']),
                        (SITE_FIND, labels['stub_find'])):
         struct.pack_into('<i', data, foff(info, site, 5) + 1, stub - (site + 5))
     # `8d 4e 04 ff 15` (5 bytes) -> `e8 rel32`.  The relocated imm32 after it is left
@@ -647,7 +666,7 @@ def apply_leak(data):
 
     print('  OK  .lkfix section: VA %#x, vsize %#x, raw %#x  (counters %#x, table %#x x%d, code %#x, %d bytes)'
           % (cnt_va, vsize, raw_len, cnt_va, tab_va, entries, code_va, len(code)))
-    for name, site in (('stub_create', SITE_CREATE), ('stub_dispose', SITE_DISPOSE),
+    for name, site in (('stub_create', SITE_CREATE), ('stub_dtor', SITE_DTOR),
                        ('stub_assign', SITE_ASSIGN), ('stub_find', SITE_FIND)):
         print('  OK  %-12s %#x  hooks %#x' % (name, labels[name], site))
     return dict(cnt_va=cnt_va, tab_va=tab_va, code_va=code_va, code_end=code_va + len(code),
@@ -671,7 +690,7 @@ def verify(out, gdi, do_laa, leak):
             raise PatchError('verify: SizeOfImage too small')
         if not (lo <= leak['cnt_va'] and leak['code_end'] <= hi):
             raise PatchError('verify: counters/code outside the section')
-        want = {SITE_CREATE: 'stub_create', SITE_DISPOSE: 'stub_dispose',
+        want = {SITE_CREATE: 'stub_create', SITE_DTOR: 'stub_dtor',
                 SITE_FIND: 'stub_find', SITE_ASSIGN: 'stub_assign'}
         for site, name in want.items():
             o = foff(info, site, 5)
@@ -778,9 +797,6 @@ def main():
         print('  size    %d bytes' % len(data))
         print('  sha256  %s' % hashlib.sha256(data).hexdigest())
         print('  sha1    %s' % hashlib.sha1(data).hexdigest())
-        if leak:
-            print('\n  READOUT (WinDbg):  dd Wrayth+%#x l5' % (leak['cnt_va'] - IMAGE_BASE))
-            print('    [0] recorded  [1] disposed  [2] table-full  [3] stale replaced  [4] lookup hits')
         return 0
     except PatchError as e:
         print('\nREFUSED: %s' % e, file=sys.stderr)
